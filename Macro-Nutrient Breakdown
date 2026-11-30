@@ -1,1 +1,34 @@
+import requests
 
+API_KEY = "YOUR_API_KEY"
+URL = "https://api.nal.usda.gov/fdc/v1/foods/search"
+
+def macro_breakdown(query):
+    resp = requests.get(URL, params={
+        "query": query,
+        "pageSize": 1,
+        "dataType": "Foundation,SR Legacy",  # generic foods, per 100 g
+        "api_key": API_KEY,
+    })
+    resp.raise_for_status()
+    food = resp.json()["foods"][0]
+
+    wanted = {
+        "Protein": "protein",
+        "Total lipid (fat)": "fat",
+        "Carbohydrate, by difference": "carbs",
+    }
+    g = {v: 0.0 for v in wanted.values()}
+    for n in food["foodNutrients"]:
+        if n["nutrientName"] in wanted:
+            g[wanted[n["nutrientName"]]] = n["value"]
+
+    # Atwater factors: 4 kcal/g protein & carbs, 9 kcal/g fat
+    kcal = {"protein": g["protein"] * 4, "fat": g["fat"] * 9, "carbs": g["carbs"] * 4}
+    total = sum(kcal.values()) or 1
+
+    print(f"{food['description']} (per 100 g)")
+    for k in ("protein", "carbs", "fat"):
+        print(f"  {k:8} {g[k]:6.1f} g   {kcal[k] / total * 100:5.1f}% of calories")
+
+macro_breakdown("chicken breast, raw")
