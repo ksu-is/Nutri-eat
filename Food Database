@@ -1,1 +1,6 @@
+from usda_fdc import FdcClient
 
+client = FdcClient("YOUR_API_KEY")
+results = client.search("apple")
+for food in results.foods:
+    print(food.description, food.fdc_id)
