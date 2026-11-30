@@ -1,1 +1,50 @@
+import requests
 
+API_KEY = "YOUR_API_KEY"
+URL = "https://api.nal.usda.gov/fdc/v1/foods/search"
+
+# USDA nutrient number -> (label, unit, adult daily value)
+# Daily values are the FDA %DV reference amounts for adults.
+MICROS = {
+    "320": ("Vitamin A (RAE)", "µg", 900),
+    "401": ("Vitamin C", "mg", 90),
+    "328": ("Vitamin D", "µg", 20),
+    "323": ("Vitamin E", "mg", 15),
+    "430": ("Vitamin K", "µg", 120),
+    "404": ("Thiamin (B1)", "mg", 1.2),
+    "405": ("Riboflavin (B2)", "mg", 1.3),
+    "406": ("Niacin (B3)", "mg", 16),
+    "415": ("Vitamin B6", "mg", 1.7),
+    "417": ("Folate", "µg", 400),
+    "418": ("Vitamin B12", "µg", 2.4),
+    "301": ("Calcium", "mg", 1300),
+    "303": ("Iron", "mg", 18),
+    "304": ("Magnesium", "mg", 420),
+    "305": ("Phosphorus", "mg", 1250),
+    "306": ("Potassium", "mg", 4700),
+    "307": ("Sodium", "mg", 2300),
+    "309": ("Zinc", "mg", 11),
+}
+
+def micro_breakdown(query):
+    resp = requests.get(URL, params={
+        "query": query,
+        "pageSize": 1,
+        "dataType": "Foundation,SR Legacy",  # generic foods, values per 100 g
+        "api_key": API_KEY,
+    })
+    resp.raise_for_status()
+    food = resp.json()["foods"][0]
+
+    found = {str(n.get("nutrientNumber")): n["value"] for n in food["foodNutrients"]}
+
+    print(f"{food['description']} (per 100 g)\n")
+    print(f"{'Nutrient':<18}{'Amount':>12}{'% DV':>8}")
+    for num, (label, unit, dv) in MICROS.items():
+        if num in found:
+            amt = found[num]
+            print(f"{label:<18}{amt:>9.2f} {unit:<2}{amt / dv * 100:>7.0f}%")
+        else:
+            print(f"{label:<18}{'n/a':>12}")
+
+micro_breakdown("spinach, raw")
