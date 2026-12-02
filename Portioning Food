@@ -1,0 +1,40 @@
+import numpy as np
+from scipy.optimize import lsq_linear   # pip install scipy numpy
+
+# Approximate values per 100 g (cooked unless noted).
+# name: (protein g, carbs g, fat g, min portion g, max portion g)
+FOODS = {
+    "chicken breast": (31.0, 0.0, 3.6, 80, 250),
+    "salmon":         (22.0, 0.0, 12.0, 80, 200),
+    "brown rice":     (2.7, 25.6, 1.0, 50, 300),
+    "sweet potato":   (2.0, 20.7, 0.2, 80, 300),
+    "broccoli":       (2.4, 7.2, 0.4, 80, 200),
+    "olive oil":      (0.0, 0.0, 100.0, 0, 20),
+}
+
+def portion_meal(ingredients, calories=600, protein_pct=30, carb_pct=40, fat_pct=30, round_to=5):
+    names = list(ingredients)
+    # grams of each macro per gram of food
+    A = np.array([[ingredients[n][i] / 100 for n in names] for i in range(3)])
+    lo = np.array([ingredients[n][3] for n in names], float)
+    hi = np.array([ingredients[n][4] for n in names], float)
+
+    target = np.array([calories * protein_pct / 100 / 4,   # protein g
+                       calories * carb_pct / 100 / 4,      # carbs g
+                       calories * fat_pct / 100 / 9])      # fat g
+
+    # Scale by target so each macro's relative miss counts equally
+    sol = lsq_linear(A / target[:, None], np.ones(3), bounds=(lo, hi))
+    grams = np.round(sol.x / round_to) * round_to
+
+    got = A @ grams
+    print(f"Target: {target[0]:.0f}P / {target[1]:.0f}C / {target[2]:.0f}F g  ({calories} kcal)")
+    for n, g in zip(names, grams):
+        if g > 0:
+            print(f"  {n:<16}{g:>5.0f} g")
+    kcal = got[0] * 4 + got[1] * 4 + got[2] * 9
+    print(f"Result: {got[0]:.0f}P / {got[1]:.0f}C / {got[2]:.0f}F g  ({kcal:.0f} kcal)")
+    return dict(zip(names, grams))
+
+meal = {k: FOODS[k] for k in ("chicken breast", "brown rice", "broccoli", "olive oil")}
+portion_meal(meal, calories=600)
