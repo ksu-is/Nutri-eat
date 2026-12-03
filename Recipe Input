@@ -1,0 +1,378 @@
+"""
+recipe_nutrition.py - macro & micronutrient breakdown for a recipe URL.
+
+    export FDC_API_KEY=your_key        # free: https://fdc.nal.usda.gov/api-key-signup
+    python recipe_nutrition.py https://example.com/some-recipe
+    python recipe_nutrition.py URL --servings 6      # override the recipe's serving count
+    python recipe_nutrition.py URL --interactive     # choose the USDA match for each ingredient
+    python recipe_nutrition.py --text my_recipe.txt  # one ingredient per line, no URL needed
+
+Needs: pip install requests
+"""
+import argparse, html, json, os, re, sys
+import requests
+
+FDC = "https://api.nal.usda.gov/fdc/v1"
+CACHE_FILE = "fdc_cache.json"
+UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
+
+# key: (label, unit, FDA daily value or None, USDA nutrient numbers in order of preference)
+NUTRIENTS = {
+    "protein":   ("Protein", "g", 50, ["203"]),
+    "carbs":     ("Carbohydrate", "g", 275, ["205"]),
+    "fat":       ("Fat", "g", 78, ["204"]),
+    "fiber":     ("Fiber", "g", 28, ["291"]),
+    "sugar":     ("Total sugars", "g", None, ["269", "269.3"]),
+    "sodium":    ("Sodium", "mg", 2300, ["307"]),
+    "potassium": ("Potassium", "mg", 4700, ["306"]),
+    "calcium":   ("Calcium", "mg", 1300, ["301"]),
+    "iron":      ("Iron", "mg", 18, ["303"]),
+    "magnesium": ("Magnesium", "mg", 420, ["304"]),
+    "zinc":      ("Zinc", "mg", 11, ["309"]),
+    "vit_a":     ("Vitamin A (RAE)", "ug", 900, ["320"]),
+    "vit_c":     ("Vitamin C", "mg", 90, ["401"]),
+    "vit_d":     ("Vitamin D", "ug", 20, ["328"]),
+    "vit_e":     ("Vitamin E", "mg", 15, ["323"]),
+    "vit_k":     ("Vitamin K", "ug", 120, ["430"]),
+    "folate":    ("Folate (DFE)", "ug", 400, ["435", "417"]),
+    "b12":       ("Vitamin B12", "ug", 2.4, ["418"]),
+}
+MACROS = ["protein", "carbs", "fat", "fiber", "sugar"]
+MICROS = [k for k in NUTRIENTS if k not in MACROS]
+
+# ------------------------------------------------------------------ units
+WEIGHT_G = {"g": 1, "gram": 1, "kg": 1000, "kilogram": 1000,
+            "oz": 28.3495, "ounce": 28.3495, "lb": 453.592, "pound": 453.592}
+VOLUME_ML = {"ml": 1, "milliliter": 1, "l": 1000, "liter": 1000, "litre": 1000,
+             "cup": 236.588, "tbsp": 14.787, "tbs": 14.787, "tablespoon": 14.787,
+             "tsp": 4.929, "teaspoon": 4.929, "pint": 473.176, "quart": 946.353}
+COUNT_UNITS = {"clove", "slice", "can", "stick", "piece", "sprig", "bunch", "head",
+               "package", "jar", "bottle", "stalk", "fillet", "ear", "bag", "box"}
+PACKAGE_UNITS = {"can", "package", "jar", "bottle", "bag", "box"}
+TINY = {"pinch": 0.36, "dash": 0.6}
+SIZES = ("small", "medium", "large")
+# fallback g/ml if USDA has no volume portion (first keyword match wins)
+DENSITY = [("powdered sugar", 0.50), ("brown sugar", 0.92), ("sugar", 0.85), ("flour", 0.52),
+           ("butter", 0.96), ("oil", 0.92), ("milk", 1.03), ("honey", 1.42), ("rice", 0.77),
+           ("oats", 0.34), ("cocoa", 0.35), ("salt", 1.2)]
+FRACTIONS = {"½": " 1/2 ", "⅓": " 1/3 ", "⅔": " 2/3 ", "¼": " 1/4 ", "¾": " 3/4 ",
+             "⅛": " 1/8 ", "⅜": " 3/8 ", "⅝": " 5/8 ", "⅞": " 7/8 "}
+DROP_WORDS = {"chopped", "diced", "minced", "sliced", "shredded", "grated", "crushed", "melted",
+              "softened", "sifted", "peeled", "divided", "packed", "finely", "roughly", "thinly",
+              "fresh", "freshly", "boneless", "skinless", "large", "medium", "small", "optional",
+              "cubed", "uncooked", "trimmed", "rinsed", "drained", "room", "temperature", "heaping", "level"}
+
+NUM = r"\d+/\d+|\d+(?:\.\d+)?(?:\s+\d+/\d+)?"
+QTY_RE = re.compile(rf"^\s*({NUM})(?:\s*(?:-|–|to)\s*({NUM}))?\s*")
+PAREN_RE = re.compile(r"^\(([^)]*)\)\s*")
+
+def _num(s):
+    total = 0.0
+    for part in s.split():
+        if "/" in part:
+            a, b = part.split("/")
+            total += float(a) / float(b)
+        else:
+            total += float(part)
+    return total
+
+def clean_name(text):
+    text = re.sub(r"\([^)]*\)", " ", text.lower())
+    text = re.split(r",| - | or | for ", text)[0]
+    words = [w for w in re.findall(r"[a-z][a-z'-]*", text) if w not in DROP_WORDS]
+    return " ".join(words).strip()
+
+def parse_ingredient(line):
+    s = html.unescape(line).strip()
+    for k, v in FRACTIONS.items():
+        s = s.replace(k, v)
+    s = re.sub(r"\s+", " ", s).lstrip("-•* ")
+    out = dict(raw=line.strip(), qty=None, unit=None, size=None, paren_g=None, name="")
+    m = QTY_RE.match(s)
+    if not m:
+        out["name"] = clean_name(s)
+        return out
+    q1 = _num(m.group(1))
+    out["qty"] = (q1 + _num(m.group(2))) / 2 if m.group(2) else q1
+    rest = s[m.end():]
+    pm = PAREN_RE.match(rest)
+    if pm:                       # e.g. "1 (14 ounce) can tomatoes"
+        wm = re.search(rf"({NUM})\s*-?\s*(oz|ounces?|g|grams?|lbs?|pounds?|kg)\b", pm.group(1).lower())
+        if wm:
+            wu = wm.group(2)
+            wu = wu[:-1] if wu not in WEIGHT_G and wu[:-1] in WEIGHT_G else wu
+            out["paren_g"] = _num(wm.group(1)) * WEIGHT_G[wu]
+        rest = rest[pm.end():]
+    low = rest.lower()
+    fl = re.match(r"(fl\.?\s*oz\.?|fluid ounces?)\s*", low)
+    if fl:
+        out["unit"], out["_ml"] = "floz", 29.574
+        rest = rest[fl.end():]
+    else:
+        tok = re.match(r"([A-Za-z]+)\.?\s*", rest)
+        if tok:
+            u = tok.group(1).lower()
+            base = u[:-1] if u.endswith("s") and u[:-1] in {*WEIGHT_G, *VOLUME_ML, *COUNT_UNITS} else u
+            if base in WEIGHT_G or base in VOLUME_ML or base in COUNT_UNITS or u in TINY:
+                out["unit"] = u if u in TINY else base
+                rest = rest[tok.end():]
+    rest = re.sub(r"^of\s+", "", rest.strip(), flags=re.I)
+    sz = re.search(r"\b(small|medium|large)\b", rest.lower())
+    out["size"] = sz.group(1) if sz else None
+    out["name"] = clean_name(rest)
+    return out
+
+# ------------------------------------------------------------------ recipe fetching
+def _find_recipe(node):
+    if isinstance(node, list):
+        for n in node:
+            if (r := _find_recipe(n)): return r
+    elif isinstance(node, dict):
+        t = node.get("@type")
+        if "Recipe" in (t if isinstance(t, list) else [t]):
+            return node
+        for v in node.values():
+            if isinstance(v, (list, dict)) and (r := _find_recipe(v)): return r
+    return None
+
+def parse_servings(y):
+    if isinstance(y, list):
+        y = next((v for v in y if re.search(r"\d", str(v))), None)
+    m = re.search(r"\d+(?:\.\d+)?", str(y)) if y is not None else None
+    return float(m.group()) if m else None
+
+def fetch_recipe(url):
+    r = requests.get(url, headers=UA, timeout=20)
+    r.raise_for_status()
+    for block in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+                            r.text, re.S | re.I):
+        try:
+            rec = _find_recipe(json.loads(block.strip()))
+        except json.JSONDecodeError:
+            continue
+        if rec and rec.get("recipeIngredient"):
+            return (html.unescape(str(rec.get("name", "Recipe"))),
+                    [str(i) for i in rec["recipeIngredient"]],
+                    parse_servings(rec.get("recipeYield")))
+    raise RuntimeError("No structured recipe found on that page. Copy the ingredient list into a "
+                       "text file (one per line) and run with --text instead.")
+
+# ------------------------------------------------------------------ USDA lookups (cached)
+CACHE = json.load(open(CACHE_FILE)) if os.path.exists(CACHE_FILE) else {}
+
+def save_cache():
+    with open(CACHE_FILE, "w") as f:
+        json.dump(CACHE, f)
+
+def http_json(path, params):
+    r = requests.get(f"{FDC}/{path}", params=params, timeout=20)
+    if r.status_code == 429:
+        sys.exit("USDA rate limit reached (DEMO_KEY allows only ~30 requests/hour). "
+                 "Use your own free key; results are cached so a re-run picks up where this stopped.")
+    r.raise_for_status()
+    return r.json()
+
+def usda_search(name, key):
+    ck = f"search:{name}"
+    if ck not in CACHE:
+        data = http_json("foods/search", {"query": name, "pageSize": 8, "api_key": key,
+                                          "dataType": "Foundation,SR Legacy"})
+        CACHE[ck] = [{"fdcId": f["fdcId"], "description": f["description"],
+                      "nutrients": {str(n.get("nutrientNumber")): n["value"]
+                                    for n in f.get("foodNutrients", []) if n.get("value") is not None}}
+                     for f in data.get("foods", [])]
+    return CACHE[ck]
+
+def usda_portions(fdc_id, key):
+    ck = f"portions:{fdc_id}"
+    if ck not in CACHE:
+        data = http_json(f"food/{fdc_id}", {"api_key": key})
+        ports = []
+        for p in data.get("foodPortions", []):
+            mu = (p.get("measureUnit") or {})
+            parts = [p.get("portionDescription"), p.get("modifier"),
+                     mu.get("name") if mu.get("name") != "undetermined" else None, mu.get("abbreviation")]
+            desc = " ".join(str(x) for x in parts if x and x != "undetermined").lower()
+            if p.get("gramWeight"):
+                ports.append([desc, p["gramWeight"] / (p.get("amount") or 1)])
+        CACHE[ck] = ports
+    return CACHE[ck]
+
+def pick_default(results, name):
+    if not re.search(r"\b(cooked|canned|roasted|baked|boiled|fried|toasted)\b", name):
+        for r in results[:5]:
+            if "raw" in r["description"].lower():
+                return r
+    return results[0]
+
+def find_food(name, key, interactive):
+    pk = f"pick:{name}"
+    results = usda_search(name, key)
+    if not results:
+        return None
+    if pk in CACHE:
+        return next((r for r in results if r["fdcId"] == CACHE[pk]), results[0])
+    choice = pick_default(results, name)
+    if interactive:
+        print(f"\n  Matches for {name!r}:")
+        for i, r in enumerate(results[:6]):
+            print(f"    [{i}] {r['description']}" + ("   <- default" if r is choice else ""))
+        ans = input("  Pick a number (Enter = default): ").strip()
+        if ans.isdigit() and int(ans) < len(results):
+            choice = results[int(ans)]
+        CACHE[pk] = choice["fdcId"]
+    return choice
+
+# ------------------------------------------------------------------ grams conversion
+def volume_density(portions):
+    """g per ml from the USDA portion whose description is a plain volume measure."""
+    best = None
+    for desc, g in portions:
+        for unit, ml in (("cup", 236.588), ("tbsp", 14.787), ("tablespoon", 14.787),
+                         ("tsp", 4.929), ("teaspoon", 4.929)):
+            if re.search(rf"\b{unit}\b", desc) and (best is None or len(desc) < best[0]):
+                best = (len(desc), g / ml)
+    return best[1] if best else None
+
+def count_weight(unit, size, portions):
+    best, best_score = None, 0
+    for desc, g in portions:
+        if re.search(r"\b(cup|tbsp|tsp|tablespoon|teaspoon|fl oz|ml)\b", desc):
+            continue
+        score = (3 if unit and re.search(rf"\b{unit}s?\b", desc) else 0) \
+              + (2 if size and size in desc else 0) \
+              + (1 if not size and "medium" in desc else 0)
+        if score > best_score:
+            best, best_score = g, score
+    if best is None and not unit:
+        non_vol = [g for d, g in portions if not re.search(r"\b(cup|tbsp|tsp|tablespoon|teaspoon|fl oz|ml)\b", d)]
+        best = non_vol[0] if non_vol else None
+    return best
+
+def to_grams(p, portions):
+    """Return (grams or None, note)."""
+    q, u = p["qty"], p["unit"]
+    if u in TINY:
+        return q * TINY[u], "pinch/dash estimate"
+    if u in WEIGHT_G:
+        return q * WEIGHT_G[u], ""
+    if u in PACKAGE_UNITS and p["paren_g"]:
+        return q * p["paren_g"], ""
+    ml = 29.574 if u == "floz" else VOLUME_ML.get(u)
+    if ml:
+        d = volume_density(portions)
+        if d:
+            return q * ml * d, ""
+        name = p["name"]
+        d = next((v for k, v in DENSITY if k in name), None)
+        if d:
+            return q * ml * d, "density from built-in table"
+        return q * ml, "ASSUMED 1 g/ml"
+    g = count_weight(u, p["size"], portions)
+    if g:
+        return q * g, "" if (u or p["size"]) else "assumed a medium/typical item"
+    return None, "COULD NOT CONVERT TO GRAMS"
+
+# ------------------------------------------------------------------ nutrient math
+def per100(nutrients, key):
+    label, unit, dv, nums = NUTRIENTS[key]
+    for n in nums:
+        if n in nutrients:
+            return nutrients[n], True
+    if key == "vit_d" and "324" in nutrients:          # IU -> ug
+        return nutrients["324"] / 40, True
+    return 0.0, False
+
+def analyze(lines, usda_key, interactive=False):
+    rows, totals, gaps = [], {k: 0.0 for k in NUTRIENTS}, {k: 0 for k in NUTRIENTS}
+    counted = 0
+    for line in lines:
+        p = parse_ingredient(line)
+        row = dict(line=line.strip(), grams=None, match="", flags=[])
+        if p["qty"] is None or not p["name"] or p["name"] == "water":
+            row["flags"].append("skipped (no quantity or just water)")
+            rows.append(row); continue
+        food = find_food(p["name"], usda_key, interactive)
+        if not food:
+            row["flags"].append("NO USDA MATCH"); rows.append(row); continue
+        row["match"] = food["description"]
+        words = [w.rstrip("s") for w in p["name"].split() if len(w) > 2]
+        if words and sum(w in food["description"].lower() for w in words) / len(words) < 0.6:
+            row["flags"].append("LOW-CONFIDENCE MATCH")
+        needs_portions = p["unit"] not in WEIGHT_G and not (p["unit"] in PACKAGE_UNITS and p["paren_g"]) \
+            and p["unit"] not in TINY
+        portions = usda_portions(food["fdcId"], usda_key) if needs_portions else []
+        grams, note = to_grams(p, portions)
+        if note:
+            row["flags"].append(note)
+        if grams is None:
+            rows.append(row); continue
+        row["grams"] = grams
+        counted += 1
+        for k in NUTRIENTS:
+            v, found = per100(food["nutrients"], k)
+            totals[k] += v * grams / 100
+            gaps[k] += 0 if found else 1
+        rows.append(row)
+    return rows, totals, gaps, counted
+
+# ------------------------------------------------------------------ report
+def report(title, rows, totals, gaps, counted, servings):
+    print(f"\n{title}")
+    print("=" * len(title))
+    print(f"{'Ingredient':<44}{'Grams':>7}  USDA match / notes")
+    for r in rows:
+        g = f"{r['grams']:.0f}" if r["grams"] else "-"
+        notes = "; ".join(r["flags"])
+        print(f"{r['line'][:43]:<44}{g:>7}  {r['match'][:44]}" + (f"  [{notes}]" if notes else ""))
+    skipped = sum(1 for r in rows if r["grams"] is None)
+    if skipped:
+        print(f"\n!! {skipped} ingredient(s) left out of the totals - results undercount.")
+    ps = {k: v / servings for k, v in totals.items()}
+    kcal = ps["protein"] * 4 + ps["carbs"] * 4 + ps["fat"] * 9
+    print(f"\nPER SERVING  ({servings:g} servings, {sum(r['grams'] or 0 for r in rows)/servings:.0f} g each)")
+    print(f"  Calories (4/4/9 estimate): {kcal:.0f} kcal")
+    for k in MACROS:
+        label, unit, dv, _ = NUTRIENTS[k]
+        share = ""
+        if k in ("protein", "carbs", "fat") and kcal:
+            share = f"  ({ps[k] * (9 if k == 'fat' else 4) / kcal * 100:.0f}% of calories)"
+        print(f"  {label:<16}{ps[k]:>8.1f} {unit}{share}")
+    print(f"\n  {'Micronutrient':<18}{'Amount':>10}{'% DV':>8}   data gaps")
+    for k in MICROS:
+        label, unit, dv, _ = NUTRIENTS[k]
+        gap = f"{gaps[k]}/{counted} ingredients" if gaps[k] else ""
+        print(f"  {label:<18}{ps[k]:>8.1f} {unit:<2}{ps[k] / dv * 100:>6.0f}%   {gap}")
+    print("\nNotes: values come from USDA FoodData Central (raw/generic foods) and assume the recipe's\n"
+          "ingredients as listed. 'Data gaps' = USDA had no value, counted as 0 (often a true zero,\n"
+          "e.g. B12 in vegetables). % DV uses general adult FDA reference amounts. Estimates only.")
+
+def main():
+    ap = argparse.ArgumentParser(description="Nutrition breakdown for a recipe URL.")
+    ap.add_argument("url", nargs="?")
+    ap.add_argument("--text", help="text file with one ingredient per line (instead of a URL)")
+    ap.add_argument("--servings", type=float, help="override the recipe's serving count")
+    ap.add_argument("--interactive", action="store_true", help="choose the USDA match for each ingredient")
+    ap.add_argument("--key", default=os.environ.get("FDC_API_KEY"))
+    a = ap.parse_args()
+    if not a.key:
+        sys.exit("Set FDC_API_KEY (free at https://fdc.nal.usda.gov/api-key-signup) or pass --key.")
+    if a.text:
+        lines = [l for l in open(a.text).read().splitlines() if l.strip()]
+        title, servings = os.path.basename(a.text), None
+    elif a.url:
+        title, lines, servings = fetch_recipe(a.url)
+    else:
+        ap.error("give a recipe URL or --text FILE")
+    servings = a.servings or servings
+    if not servings:
+        servings = float(input("Servings not found on the page. How many does it make? "))
+    try:
+        rows, totals, gaps, counted = analyze(lines, a.key, a.interactive)
+    finally:
+        save_cache()
+    report(title, rows, totals, gaps, counted, servings)
+
+if __name__ == "__main__":
+    main()
