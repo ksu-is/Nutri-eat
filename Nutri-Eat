@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""
+recipe_nutrition.py - macro & micronutrient breakdown for a recipe URL.
+Uses Open Food Facts (free, no API key or signup).
+
+    python recipe_nutrition.py https://example.com/some-recipe
+    python recipe_nutrition.py URL --servings 6      # override the recipe's serving count
+    python recipe_nutrition.py URL --interactive     # choose the product match for each ingredient
+    python recipe_nutrition.py --text my_recipe.txt  # one ingredient per line, no URL needed
+
+Needs: pip install requests
+"""
+import argparse, html, json, os, re, statistics, sys, time
+import requests
+
+OFF_SEARCH = "https://world.openfoodfacts.org/cgi/search.pl"   # legacy keyword search (no key)
+CACHE_FILE = "off_cache.json"
+SEARCH_GAP = 6.5            # seconds between searches; OFF asks for <= ~10 searches/min
+# Open Food Facts asks apps to identify themselves; add your email if you like.
+UA = {"User-Agent": "RecipeNutrition/1.0 (personal project)"}
+PAGE_UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                         "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
+
+# key: (label, unit, FDA daily value or None, Open Food Facts nutriment names).
+# OFF stores every *_100g value in grams; we convert to the unit shown.
+NUTRIENTS = {
+    "protein":   ("Protein", "g", 50, ["proteins_100g"]),
+    "carbs":     ("Carbohydrate", "g", 275, ["carbohydrates_100g"]),
+    "fat":       ("Fat", "g", 78, ["fat_100g"]),
+    "fiber":     ("Fiber", "g", 28, ["fiber_100g"]),
+    "sugar":     ("Total sugars", "g", None, ["sugars_100g"]),
+    "sodium":    ("Sodium", "mg", 2300, ["sodium_100g"]),
+    "potassium": ("Potassium", "mg", 4700, ["potassium_100g"]),
+    "calcium":   ("Calcium", "mg", 1300, ["calcium_100g"]),
+    "iron":      ("Iron", "mg", 18, ["iron_100g"]),
+    "magnesium": ("Magnesium", "mg", 420, ["magnesium_100g"]),
+    "zinc":      ("Zinc", "mg", 11, ["zinc_100g"]),
+    "vit_a":     ("Vitamin A (RAE)", "ug", 900, ["vitamin-a_100g"]),
+    "vit_c":     ("Vitamin C", "mg", 90, ["vitamin-c_100g"]),
+    "vit_d":     ("Vitamin D", "ug", 20, ["vitamin-d_100g"]),
+    "vit_e":     ("Vitamin E", "mg", 15, ["vitamin-e_100g"]),
+    "vit_k":     ("Vitamin K", "ug", 120, ["vitamin-k_100g"]),
+    "folate":    ("Folate", "ug", 400, ["vitamin-b9_100g", "folates_100g"]),
+    "b12":       ("Vitamin B12", "ug", 2.4, ["vitamin-b12_100g"]),
+}
+FROM_GRAMS = {"g": 1, "mg": 1e3, "ug": 1e6}
+MACROS = ["protein", "carbs", "fat", "fiber", "sugar"]
+MICROS = [k for k in NUTRIENTS if k not in MACROS]
+
+# ------------------------------------------------------------------ units
+WEIGHT_G = {"g": 1, "gram": 1, "kg": 1000, "kilogram": 1000,
+            "oz": 28.3495, "ounce": 28.3495, "lb": 453.592, "pound": 453.592}
+VOLUME_ML = {"ml": 1, "milliliter": 1, "l": 1000, "liter": 1000, "litre": 1000,
+             "cup": 236.588, "tbsp": 14.787, "tbs": 14.787, "tablespoon": 14.787,
+             "tsp": 4.929, "teaspoon": 4.929, "pint": 473.176, "quart": 946.353}
+COUNT_UNITS = {"clove", "slice", "can", "stick", "piece", "sprig", "bunch", "head",
+               "package", "jar", "bottle", "stalk", "fillet", "ear", "bag", "box"}
+PACKAGE_UNITS = {"can", "package", "jar", "bottle", "bag", "box"}
+TINY = {"pinch": 0.36, "dash": 0.6}
+SIZES = ("small", "medium", "large")
+# Open Food Facts has no portion data, so volume and count amounts use these typical values.
+# Typical grams per ml (cups/tbsp/tsp -> grams); first match wins, so specific names come first.
+DENSITY = [
+    ("powdered sugar", .51), ("confectioners sugar", .51), ("brown sugar", .92), ("sugar", .85),
+    ("whole wheat flour", .51), ("bread flour", .54), ("cornstarch", .54), ("flour", .53),
+    ("baking powder", .97), ("baking soda", .93), ("cocoa", .36), ("salt", 1.2),
+    ("peanut butter", 1.09), ("butter", .96), ("olive oil", .91), ("oil", .92),
+    ("sour cream", 1.01), ("heavy cream", 1.01), ("cream", 1.01), ("yogurt", 1.03), ("milk", 1.03),
+    ("honey", 1.42), ("maple syrup", 1.36), ("molasses", 1.4), ("soy sauce", 1.1),
+    ("broth", 1.0), ("stock", 1.0), ("vinegar", 1.0), ("wine", 1.0), ("juice", 1.04),
+    ("cooked rice", .67), ("rice", .78), ("quinoa", .72), ("oats", .34), ("lentils", .81),
+    ("parmesan", .42), ("cheese", .48), ("breadcrumbs", .46), ("chocolate chips", .72),
+    ("almonds", .59), ("walnuts", .49), ("raisins", .61),
+]
+# Typical grams per item. Keys inside: a unit (clove), a size (large), or "_" for the default.
+COUNT_G = [
+    ("egg white", {"_": 33}), ("egg yolk", {"_": 17}),
+    ("egg", {"small": 38, "medium": 44, "large": 50, "_": 50}),
+    ("garlic", {"clove": 3, "head": 40, "_": 3}),
+    ("green onion", {"_": 15}), ("scallion", {"_": 15}), ("shallot", {"_": 40}),
+    ("onion", {"small": 70, "medium": 110, "large": 150, "_": 110}),
+    ("sweet potato", {"small": 100, "medium": 130, "large": 180, "_": 130}),
+    ("potato", {"small": 120, "medium": 170, "large": 280, "_": 170}),
+    ("tomato", {"small": 91, "medium": 123, "large": 182, "_": 123}),
+    ("carrot", {"small": 50, "medium": 61, "large": 72, "_": 61}),
+    ("celery", {"stalk": 40, "_": 40}),
+    ("bell pepper", {"small": 75, "medium": 119, "large": 164, "_": 119}),
+    ("jalapeno", {"_": 14}), ("cucumber", {"_": 200}), ("zucchini", {"_": 196}),
+    ("lemon", {"_": 58}), ("lime", {"_": 44}), ("orange", {"_": 131}),
+    ("apple", {"small": 149, "medium": 182, "large": 223, "_": 182}),
+    ("banana", {"small": 101, "medium": 118, "large": 136, "_": 118}),
+    ("avocado", {"_": 150}), ("butter", {"stick": 113, "_": 113}),
+    ("bread", {"slice": 28, "_": 28}), ("tortilla", {"_": 45}),
+    ("chicken breast", {"_": 170}),
+]
+
+def lookup(table, name):
+    for kw, val in table:
+        if re.search(rf"\b{re.escape(kw)}s?\b", name):
+            return val
+    return None
+
+FRACTIONS = {"½": " 1/2 ", "⅓": " 1/3 ", "⅔": " 2/3 ", "¼": " 1/4 ", "¾": " 3/4 ",
+             "⅛": " 1/8 ", "⅜": " 3/8 ", "⅝": " 5/8 ", "⅞": " 7/8 "}
+DROP_WORDS = {"chopped", "diced", "minced", "sliced", "shredded", "grated", "crushed", "melted",
+              "softened", "sifted", "peeled", "divided", "packed", "finely", "roughly", "thinly",
+              "fresh", "freshly", "boneless", "skinless", "large", "medium", "small", "optional",
+              "cubed", "uncooked", "trimmed", "rinsed", "drained", "room", "temperature", "heaping", "level"}
+
+NUM = r"\d+/\d+|\d+(?:\.\d+)?(?:\s+\d+/\d+)?"
+QTY_RE = re.compile(rf"^\s*({NUM})(?:\s*(?:-|–|to)\s*({NUM}))?\s*")
+PAREN_RE = re.compile(r"^\(([^)]*)\)\s*")
+
+def _num(s):
+    total = 0.0
+    for part in s.split():
+        if "/" in part:
+            a, b = part.split("/")
+            total += float(a) / float(b)
+        else:
+            total += float(part)
+    return total
+
+def clean_name(text):
+    text = re.sub(r"\([^)]*\)", " ", text.lower())
+    text = re.split(r",| - | or | for ", text)[0]
+    words = [w for w in re.findall(r"[a-z][a-z'-]*", text) if w not in DROP_WORDS]
+    return " ".join(words).strip()
+
+def parse_ingredient(line):
+    s = html.unescape(line).strip()
+    for k, v in FRACTIONS.items():
+        s = s.replace(k, v)
+    s = re.sub(r"\s+", " ", s).lstrip("-•* ")
+    out = dict(raw=line.strip(), qty=None, unit=None, size=None, paren_g=None, name="")
+    m = QTY_RE.match(s)
+    if not m:
+        out["name"] = clean_name(s)
+        return out
+    q1 = _num(m.group(1))
+    out["qty"] = (q1 + _num(m.group(2))) / 2 if m.group(2) else q1
+    rest = s[m.end():]
+    pm = PAREN_RE.match(rest)
+    if pm:                       # e.g. "1 (14 ounce) can tomatoes"
+        wm = re.search(rf"({NUM})\s*-?\s*(oz|ounces?|g|grams?|lbs?|pounds?|kg)\b", pm.group(1).lower())
+        if wm:
+            wu = wm.group(2)
+            wu = wu[:-1] if wu not in WEIGHT_G and wu[:-1] in WEIGHT_G else wu
+            out["paren_g"] = _num(wm.group(1)) * WEIGHT_G[wu]
+        rest = rest[pm.end():]
+    low = rest.lower()
+    fl = re.match(r"(fl\.?\s*oz\.?|fluid ounces?)\s*", low)
+    if fl:
+        out["unit"], out["_ml"] = "floz", 29.574
+        rest = rest[fl.end():]
+    else:
+        tok = re.match(r"([A-Za-z]+)\.?\s*", rest)
+        if tok:
+            u = tok.group(1).lower()
+            base = u[:-1] if u.endswith("s") and u[:-1] in {*WEIGHT_G, *VOLUME_ML, *COUNT_UNITS} else u
+            if base in WEIGHT_G or base in VOLUME_ML or base in COUNT_UNITS or u in TINY:
+                out["unit"] = u if u in TINY else base
+                rest = rest[tok.end():]
+    rest = re.sub(r"^of\s+", "", rest.strip(), flags=re.I)
+    sz = re.search(r"\b(small|medium|large)\b", rest.lower())
+    out["size"] = sz.group(1) if sz else None
+    out["name"] = clean_name(rest)
+    return out
+
+# ------------------------------------------------------------------ recipe fetching
+def _find_recipe(node):
+    if isinstance(node, list):
+        for n in node:
+            if (r := _find_recipe(n)): return r
+    elif isinstance(node, dict):
+        t = node.get("@type")
+        if "Recipe" in (t if isinstance(t, list) else [t]):
+            return node
+        for v in node.values():
+            if isinstance(v, (list, dict)) and (r := _find_recipe(v)): return r
+    return None
+
+def parse_servings(y):
+    if isinstance(y, list):
+        y = next((v for v in y if re.search(r"\d", str(v))), None)
+    m = re.search(r"\d+(?:\.\d+)?", str(y)) if y is not None else None
+    return float(m.group()) if m else None
+
+def fetch_recipe(url):
+    r = requests.get(url, headers=PAGE_UA, timeout=20)
+    r.raise_for_status()
+    for block in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+                            r.text, re.S | re.I):
+        try:
+            rec = _find_recipe(json.loads(block.strip()))
+        except json.JSONDecodeError:
+            continue
+        if rec and rec.get("recipeIngredient"):
+            return (html.unescape(str(rec.get("name", "Recipe"))),
+                    [str(i) for i in rec["recipeIngredient"]],
+                    parse_servings(rec.get("recipeYield")))
+    raise RuntimeError("No structured recipe found on that page. Copy the ingredient list into a "
+                       "text file (one per line) and run with --text instead.")
+
+# ------------------------------------------------------------------ Open Food Facts lookups (cached)
+CACHE = json.load(open(CACHE_FILE)) if os.path.exists(CACHE_FILE) else {}
+_last_search = [0.0]
+
+def save_cache():
+    with open(CACHE_FILE, "w") as f:
+        json.dump(CACHE, f)
+
+def extract(nutriments):
+    """OFF nutriments -> {key: value in the unit shown in NUTRIENTS}; missing nutrients are left out."""
+    out = {}
+    for k, (label, unit, dv, names) in NUTRIENTS.items():
+        for n in names:
+            try:
+                v = nutriments.get(n)
+                if v is not None and v != "":
+                    out[k] = float(v) * FROM_GRAMS[unit]
+                    break
+            except (TypeError, ValueError):
+                continue
+    if "sodium" not in out:                       # salt (g) -> sodium (mg): salt = sodium x 2.5
+        try:
+            out["sodium"] = float(nutriments["salt_100g"]) / 2.5 * 1000
+        except (KeyError, TypeError, ValueError):
+            pass
+    return out
+
+def off_search(name):
+    ck = f"search:{name}"
+    if ck in CACHE:
+        return CACHE[ck]
+    wait = SEARCH_GAP - (time.time() - _last_search[0])
+    if wait > 0:
+        time.sleep(wait)
+    print(f"  searching Open Food Facts for {name!r} ...", file=sys.stderr, flush=True)
+    r = requests.get(OFF_SEARCH, headers=UA, timeout=30, params={
+        "search_terms": name, "search_simple": 1, "action": "process", "json": 1,
+        "page_size": 24, "sort_by": "unique_scans_n",          # most-scanned (popular) first
+        "fields": "code,product_name,generic_name,brands,nutriments"})
+    _last_search[0] = time.time()
+    if r.status_code in (429, 503):
+        save_cache()
+        sys.exit("Open Food Facts is rate-limiting or busy. Wait a minute and re-run; "
+                 "everything fetched so far is cached.")
+    r.raise_for_status()
+    try:
+        data = r.json()
+    except ValueError:
+        sys.exit("Open Food Facts did not return JSON (the legacy search may have changed). "
+                 "Tell me what you saw and I'll update the lookup.")
+    prods = []
+    for p in data.get("products", []):
+        vals = extract(p.get("nutriments") or {})
+        if not all(k in vals for k in ("protein", "carbs", "fat")):
+            continue                                  # need complete macros
+        if vals["protein"] + vals["carbs"] + vals["fat"] > 101:
+            continue                                  # impossible (bad crowd-sourced data)
+        if not (p.get("product_name") or "").strip():
+            continue
+        prods.append({"code": p.get("code"), "name": p["product_name"].strip(),
+                      "generic": (p.get("generic_name") or "").strip(),
+                      "brand": (p.get("brands") or "").split(",")[0].strip(), "n": vals})
+    CACHE[ck] = prods
+    return prods
+
+def relevance(name, prod):
+    text = f"{prod['name']} {prod['generic']}".lower()
+    words = [w.rstrip("s") for w in name.split() if len(w) > 2]
+    return sum(w in text for w in words) / len(words) if words else 0.0
+
+def find_food(name, interactive):
+    """Return {description, n (nutrients per 100 g), low (bool)} or None."""
+    prods = off_search(name)
+    if not prods:
+        return None
+    # best name match first, then the products with the most nutrient data (stable: keeps popularity order)
+    ranked = sorted(prods, key=lambda p: (-round(relevance(name, p), 1), -len(p["n"])))
+    pk = f"pick:{name}"
+    if interactive and pk not in CACHE:
+        print(f"\n  Matches for {name!r}:")
+        for i, p in enumerate(ranked[:8]):
+            n = p["n"]
+            print(f"    [{i}] {p['name']} ({p['brand'] or 'no brand'})  "
+                  f"P{n['protein']:.0f}/C{n['carbs']:.0f}/F{n['fat']:.0f} per 100 g")
+        ans = input("  Pick a number (Enter = median of the best 5): ").strip()
+        if ans.isdigit() and int(ans) < min(8, len(ranked)):
+            CACHE[pk] = ranked[int(ans)]["code"]
+    if CACHE.get(pk):
+        p = next((x for x in prods if x["code"] == CACHE[pk]), None)
+        if p:
+            return dict(description=f"{p['name']} ({p['brand'] or 'no brand'})", n=p["n"],
+                        low=relevance(name, p) < 0.6)
+    top = ranked[:5]
+    med = {}
+    for k in NUTRIENTS:
+        vals = [p["n"][k] for p in top if k in p["n"]]
+        if vals:
+            med[k] = statistics.median(vals)
+    desc = (f"only match: {top[0]['name']}" if len(top) == 1
+            else f"median of {len(top)} products, e.g. {top[0]['name']}")
+    return dict(description=desc, n=med,
+                low=relevance(name, ranked[0]) < 0.6)
+
+# ------------------------------------------------------------------ grams conversion
+def to_grams(p):
+    """Return (grams or None, note)."""
+    q, u, name = p["qty"], p["unit"], p["name"]
+    if u in TINY:
+        return q * TINY[u], "pinch/dash estimate"
+    if u in WEIGHT_G:
+        return q * WEIGHT_G[u], ""
+    if u in PACKAGE_UNITS and p["paren_g"]:
+        return q * p["paren_g"], ""
+    ml = 29.574 if u == "floz" else VOLUME_ML.get(u)
+    if ml:
+        if re.fullmatch(r"water", name):
+            return q * ml, ""
+        d = lookup(DENSITY, name)
+        if d:
+            return q * ml * d, ""
+        return q * ml, "ASSUMED 1 g/ml"
+    entry = lookup(COUNT_G, name)
+    if entry:
+        key = u or p["size"] or "_"
+        g = entry.get(key) if key in entry else (entry["_"] if u in (None, "piece") else None)
+        if g:
+            return q * g, "typical weight (estimate)"
+    return None, "COULD NOT CONVERT TO GRAMS"
+
+# ------------------------------------------------------------------ analysis
+def analyze(lines, interactive=False):
+    rows, totals, gaps = [], {k: 0.0 for k in NUTRIENTS}, {k: 0 for k in NUTRIENTS}
+    counted = 0
+    for line in lines:
+        p = parse_ingredient(line)
+        row = dict(line=line.strip(), grams=None, match="", flags=[])
+        if p["qty"] is None or not p["name"] or p["name"] == "water":
+            row["flags"].append("skipped (no quantity or just water)")
+            rows.append(row); continue
+        grams, note = to_grams(p)
+        if grams is None:
+            row["flags"].append(note); rows.append(row); continue
+        food = find_food(p["name"], interactive)
+        if not food:
+            row["flags"].append("NO PRODUCT MATCH"); rows.append(row); continue
+        row["match"] = food["description"]
+        if note:
+            row["flags"].append(note)
+        if food["low"]:
+            row["flags"].append("LOW-CONFIDENCE MATCH")
+        row["grams"] = grams
+        counted += 1
+        for k in NUTRIENTS:
+            v = food["n"].get(k)
+            totals[k] += (v or 0.0) * grams / 100
+            gaps[k] += v is None
+        rows.append(row)
+    return rows, totals, gaps, counted
+
+# ------------------------------------------------------------------ report
+def report(title, rows, totals, gaps, counted, servings):
+    print(f"\n{title}")
+    print("=" * len(title))
+    print(f"{'Ingredient':<44}{'Grams':>7}  Open Food Facts match / notes")
+    for r in rows:
+        g = f"{r['grams']:.0f}" if r["grams"] else "-"
+        notes = "; ".join(r["flags"])
+        print(f"{r['line'][:43]:<44}{g:>7}  {r['match'][:44]}" + (f"  [{notes}]" if notes else ""))
+    skipped = sum(1 for r in rows if r["grams"] is None)
+    if skipped:
+        print(f"\n!! {skipped} ingredient(s) left out of the totals - results undercount.")
+    ps = {k: v / servings for k, v in totals.items()}
+    kcal = ps["protein"] * 4 + ps["carbs"] * 4 + ps["fat"] * 9
+    print(f"\nPER SERVING  ({servings:g} servings, {sum(r['grams'] or 0 for r in rows)/servings:.0f} g each)")
+    print(f"  Calories (4/4/9 estimate): {kcal:.0f} kcal")
+    for k in MACROS:
+        label, unit, dv, _ = NUTRIENTS[k]
+        share = ""
+        if k in ("protein", "carbs", "fat") and kcal:
+            share = f"  ({ps[k] * (9 if k == 'fat' else 4) / kcal * 100:.0f}% of calories)"
+        print(f"  {label:<16}{ps[k]:>8.1f} {unit}{share}")
+    print(f"\n  {'Micronutrient':<18}{'Amount':>10}{'% DV':>8}   data gaps")
+    for k in MICROS:
+        label, unit, dv, _ = NUTRIENTS[k]
+        gap = f"{gaps[k]}/{counted} ingredients" if gaps[k] else ""
+        print(f"  {label:<18}{ps[k]:>8.1f} {unit:<2}{ps[k] / dv * 100:>6.0f}%   {gap}")
+    print("\nNotes: values come from Open Food Facts, a crowd-sourced database of mostly packaged\n"
+          "products (typically the median of the best-matching ones), so brand differences and\n"
+          "gaps are expected. Cups/spoons/items are converted with typical densities and weights.\n"
+          "'Data gaps' = no product reported that nutrient, counted as 0, so micronutrients\n"
+          "usually undercount. % DV uses general adult FDA reference amounts. Estimates only.")
+
+def main():
+    ap = argparse.ArgumentParser(description="Nutrition breakdown for a recipe URL.")
+    ap.add_argument("url", nargs="?")
+    ap.add_argument("--text", help="text file with one ingredient per line (instead of a URL)")
+    ap.add_argument("--servings", type=float, help="override the recipe's serving count")
+    ap.add_argument("--interactive", action="store_true", help="choose the product match for each ingredient")
+    a = ap.parse_args()
+    if a.text:
+        lines = [l for l in open(a.text).read().splitlines() if l.strip()]
+        title, servings = os.path.basename(a.text), None
+    elif a.url:
+        title, lines, servings = fetch_recipe(a.url)
+    else:
+        ap.error("give a recipe URL or --text FILE")
+    servings = a.servings or servings
+    if not servings:
+        servings = float(input("Servings not found on the page. How many does it make? "))
+    try:
+        rows, totals, gaps, counted = analyze(lines, a.interactive)
+    finally:
+        save_cache()
+    report(title, rows, totals, gaps, counted, servings)
+
+if __name__ == "__main__":
+    main()
